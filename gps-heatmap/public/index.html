@@ -166,10 +166,13 @@
     ></script>
     <script src="https://unpkg.com/leaflet.heat@0.2.0/dist/leaflet-heat.js"></script>
     <script>
-      const map = L.map("map", { zoomControl: true }).setView(
-        [20, 0],
-        2,
-      );
+      const map = L.map("map", {
+        zoomControl: true,
+        attributionControl: false,
+      }).setView([20, 0], 2);
+      L.control
+        .attribution({ prefix: false, position: "bottomright" })
+        .addTo(map);
       L.tileLayer("https://tile.openstreetmap.org/{z}/{x}/{y}.png", {
         maxZoom: 19,
         attribution:
