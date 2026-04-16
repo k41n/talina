@@ -1,0 +1,464 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Dashcam GPS + Vegetation Heatmap</title>
+    <link
+      rel="stylesheet"
+      href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css"
+      integrity="sha256-p4NxAoJBhIIN+hmNHrzRCf9tD/miZyoHS5obTRR9BMY="
+      crossorigin=""
+    />
+    <style>
+      :root {
+        color-scheme: dark light;
+      }
+      * {
+        box-sizing: border-box;
+      }
+      html,
+      body {
+        margin: 0;
+        height: 100%;
+        font-family:
+          -apple-system, system-ui, "Segoe UI", Roboto, Helvetica, Arial,
+          sans-serif;
+      }
+      body {
+        display: flex;
+        flex-direction: column;
+        background: #0f1115;
+        color: #e5e7eb;
+      }
+      header {
+        padding: 12px 16px;
+        background: #161a21;
+        border-bottom: 1px solid #242a33;
+        display: flex;
+        gap: 12px;
+        align-items: center;
+        flex-wrap: wrap;
+      }
+      header h1 {
+        margin: 0;
+        font-size: 15px;
+        font-weight: 600;
+        letter-spacing: 0.2px;
+      }
+      header .spacer {
+        flex: 1;
+      }
+      input[type="file"] {
+        background: #1f2530;
+        color: #e5e7eb;
+        border: 1px solid #2d3542;
+        padding: 6px 10px;
+        border-radius: 6px;
+        font-size: 13px;
+      }
+      button {
+        background: #3b82f6;
+        border: none;
+        color: white;
+        padding: 7px 14px;
+        border-radius: 6px;
+        font-size: 13px;
+        font-weight: 500;
+        cursor: pointer;
+      }
+      button:disabled {
+        opacity: 0.5;
+        cursor: not-allowed;
+      }
+      #progressWrap {
+        flex-basis: 100%;
+        height: 4px;
+        background: #242a33;
+        border-radius: 2px;
+        overflow: hidden;
+        display: none;
+      }
+      #progressBar {
+        height: 100%;
+        background: #22c55e;
+        width: 0%;
+        transition: width 0.15s ease;
+      }
+      #status {
+        font-size: 12px;
+        color: #9ca3af;
+      }
+      #status.error {
+        color: #f87171;
+      }
+      #map {
+        flex: 1;
+        background: #0f1115;
+      }
+      .legend {
+        background: rgba(20, 24, 31, 0.92);
+        color: #e5e7eb;
+        padding: 10px 12px;
+        border-radius: 8px;
+        border: 1px solid #2d3542;
+        font-size: 12px;
+        line-height: 1.4;
+        min-width: 160px;
+      }
+      .legend b {
+        display: block;
+        font-size: 11px;
+        letter-spacing: 0.5px;
+        text-transform: uppercase;
+        color: #9ca3af;
+        margin-bottom: 6px;
+      }
+      .gradient-bar {
+        height: 8px;
+        border-radius: 2px;
+        background: linear-gradient(
+          90deg,
+          #6b3e1c 0%,
+          #b07d2a 25%,
+          #d7c25a 50%,
+          #86c96c 75%,
+          #1f9d3b 100%
+        );
+        margin: 6px 0 4px;
+      }
+      .gradient-labels {
+        display: flex;
+        justify-content: space-between;
+        font-size: 10px;
+        color: #9ca3af;
+      }
+      .anomaly-swatch {
+        display: inline-block;
+        width: 10px;
+        height: 10px;
+        background: #ef4444;
+        border: 2px solid #fff;
+        border-radius: 50%;
+        margin-right: 6px;
+        vertical-align: middle;
+      }
+      .leaflet-popup-content b {
+        color: #111;
+      }
+    </style>
+  </head>
+  <body>
+    <header>
+      <h1>Dashcam GPS + Vegetation Heatmap</h1>
+      <input id="file" type="file" accept="video/mp4,video/*" />
+      <button id="upload">Upload &amp; Analyze</button>
+      <div class="spacer"></div>
+      <div id="status">Ready. Select an MP4 to analyze.</div>
+      <div id="progressWrap"><div id="progressBar"></div></div>
+    </header>
+    <div id="map"></div>
+
+    <script
+      src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"
+      integrity="sha256-20nQCchB9co0qIjJZRGuk2/Z9VM+kNiyxNV1lvTlZBo="
+      crossorigin=""
+    ></script>
+    <script src="https://unpkg.com/leaflet.heat@0.2.0/dist/leaflet-heat.js"></script>
+    <script>
+      const map = L.map("map", { zoomControl: true }).setView(
+        [20, 0],
+        2,
+      );
+      L.tileLayer("https://tile.openstreetmap.org/{z}/{x}/{y}.png", {
+        maxZoom: 19,
+        attribution:
+          '© <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors',
+      }).addTo(map);
+
+      const fileInput = document.getElementById("file");
+      const uploadBtn = document.getElementById("upload");
+      const statusEl = document.getElementById("status");
+      const progressWrap = document.getElementById("progressWrap");
+      const progressBar = document.getElementById("progressBar");
+
+      let layers = {
+        densityHeat: null,
+        exgHeat: null,
+        gliHeat: null,
+        exgCoverage: null,
+        gliCoverage: null,
+        track: null,
+        anomalies: null,
+      };
+      let layerControl = null;
+      let legend = null;
+
+      function setStatus(msg, isError = false) {
+        statusEl.textContent = msg;
+        statusEl.classList.toggle("error", Boolean(isError));
+      }
+
+      // Earth-tone → green ramp for vegetation indices.
+      function vegColor(t) {
+        const clamped = Math.max(0, Math.min(1, t));
+        const stops = [
+          [0.0, [107, 62, 28]],
+          [0.25, [176, 125, 42]],
+          [0.5, [215, 194, 90]],
+          [0.75, [134, 201, 108]],
+          [1.0, [31, 157, 59]],
+        ];
+        for (let i = 1; i < stops.length; i++) {
+          const [t1, c1] = stops[i - 1];
+          const [t2, c2] = stops[i];
+          if (clamped <= t2) {
+            const k = (clamped - t1) / (t2 - t1);
+            const r = Math.round(c1[0] + (c2[0] - c1[0]) * k);
+            const g = Math.round(c1[1] + (c2[1] - c1[1]) * k);
+            const b = Math.round(c1[2] + (c2[2] - c1[2]) * k);
+            return `rgb(${r},${g},${b})`;
+          }
+        }
+        return `rgb(${stops[stops.length - 1][1].join(",")})`;
+      }
+
+      function normalize(value, min, max) {
+        if (max - min <= 1e-9) return 0.5;
+        return (value - min) / (max - min);
+      }
+
+      function clearLayers() {
+        for (const k of Object.keys(layers)) {
+          if (layers[k]) {
+            map.removeLayer(layers[k]);
+            layers[k] = null;
+          }
+        }
+        if (layerControl) {
+          map.removeControl(layerControl);
+          layerControl = null;
+        }
+        if (legend) {
+          map.removeControl(legend);
+          legend = null;
+        }
+      }
+
+      function buildLegend(meta) {
+        const ctl = L.control({ position: "bottomright" });
+        ctl.onAdd = () => {
+          const el = L.DomUtil.create("div", "legend");
+          el.innerHTML = `
+            <b>Vegetation (ExG / GLI)</b>
+            <div class="gradient-bar"></div>
+            <div class="gradient-labels">
+              <span>low</span><span>median</span><span>high</span>
+            </div>
+            <div style="margin-top:8px;">
+              ExG range: ${meta.exg_min.toFixed(2)} → ${meta.exg_max.toFixed(2)}<br />
+              GLI range: ${meta.gli_min.toFixed(2)} → ${meta.gli_max.toFixed(2)}<br />
+              Points: ${meta.fixed}/${meta.total}
+            </div>
+            <div style="margin-top:8px;">
+              <span class="anomaly-swatch"></span>Neighbor outlier
+            </div>
+          `;
+          return el;
+        };
+        ctl.addTo(map);
+        legend = ctl;
+      }
+
+      function buildCoverageLayer(points, key, min, max) {
+        const markers = [];
+        for (const p of points) {
+          if (p[key] == null) continue;
+          const t = normalize(p[key], min, max);
+          markers.push(
+            L.circleMarker([p.lat, p.lon], {
+              radius: 7,
+              color: vegColor(t),
+              weight: 1,
+              fillColor: vegColor(t),
+              fillOpacity: 0.75,
+            }).bindPopup(
+              `<b>Frame ${p.frame}</b><br/>
+               ExG: ${p.exg == null ? "n/a" : p.exg.toFixed(3)}<br/>
+               GLI: ${p.gli == null ? "n/a" : p.gli.toFixed(3)}<br/>
+               ${p.lat.toFixed(6)}, ${p.lon.toFixed(6)}`,
+            ),
+          );
+        }
+        return L.layerGroup(markers);
+      }
+
+      function buildHeatLayer(points, key, min, max) {
+        const pts = [];
+        for (const p of points) {
+          if (p[key] == null) continue;
+          const t = normalize(p[key], min, max);
+          pts.push([p.lat, p.lon, t]);
+        }
+        return L.heatLayer(pts, {
+          radius: 28,
+          blur: 22,
+          minOpacity: 0.35,
+          maxZoom: 17,
+          gradient: {
+            0.0: "#6b3e1c",
+            0.25: "#b07d2a",
+            0.5: "#d7c25a",
+            0.75: "#86c96c",
+            1.0: "#1f9d3b",
+          },
+        });
+      }
+
+      function buildDensityHeat(points) {
+        return L.heatLayer(
+          points.map((p) => [p.lat, p.lon, 1]),
+          { radius: 22, blur: 18, minOpacity: 0.3 },
+        );
+      }
+
+      function buildTrackLine(points) {
+        return L.polyline(
+          points.map((p) => [p.lat, p.lon]),
+          { color: "#60a5fa", weight: 2, opacity: 0.55 },
+        );
+      }
+
+      function buildAnomalyLayer(anomalies) {
+        const markers = anomalies.map((a) =>
+          L.circleMarker([a.lat, a.lon], {
+            radius: 9,
+            color: "#fff",
+            weight: 2,
+            fillColor: "#ef4444",
+            fillOpacity: 0.9,
+          }).bindPopup(
+            `<b>Anomaly (${a.type})</b><br/>
+             Frame ${a.frame}<br/>
+             value: ${a.value.toFixed(3)} (baseline ${a.baseline.toFixed(3)})<br/>
+             ${a.lat.toFixed(6)}, ${a.lon.toFixed(6)}`,
+          ),
+        );
+        return L.layerGroup(markers);
+      }
+
+      function render(result) {
+        clearLayers();
+        const { points, anomalies, meta } = result;
+        if (!points.length) {
+          setStatus("No GPS fixes found in this file.", true);
+          return;
+        }
+
+        const exgs = points.map((p) => p.exg).filter((v) => v != null);
+        const glis = points.map((p) => p.gli).filter((v) => v != null);
+        const exgMin = exgs.length ? Math.min(...exgs) : 0;
+        const exgMax = exgs.length ? Math.max(...exgs) : 1;
+        const gliMin = glis.length ? Math.min(...glis) : 0;
+        const gliMax = glis.length ? Math.max(...glis) : 1;
+
+        layers.track = buildTrackLine(points).addTo(map);
+        layers.exgCoverage = buildCoverageLayer(
+          points,
+          "exg",
+          exgMin,
+          exgMax,
+        ).addTo(map);
+        layers.gliCoverage = buildCoverageLayer(
+          points,
+          "gli",
+          gliMin,
+          gliMax,
+        );
+        layers.exgHeat = buildHeatLayer(points, "exg", exgMin, exgMax).addTo(
+          map,
+        );
+        layers.gliHeat = buildHeatLayer(points, "gli", gliMin, gliMax);
+        layers.densityHeat = buildDensityHeat(points);
+        layers.anomalies = buildAnomalyLayer(anomalies).addTo(map);
+
+        layerControl = L.control
+          .layers(
+            null,
+            {
+              "Track line": layers.track,
+              "ExG coverage (points)": layers.exgCoverage,
+              "GLI coverage (points)": layers.gliCoverage,
+              "ExG heatmap": layers.exgHeat,
+              "GLI heatmap": layers.gliHeat,
+              "Density heatmap": layers.densityHeat,
+              "Anomalies": layers.anomalies,
+            },
+            { collapsed: false, position: "topright" },
+          )
+          .addTo(map);
+
+        buildLegend(meta);
+
+        const bounds = L.latLngBounds(points.map((p) => [p.lat, p.lon]));
+        map.fitBounds(bounds.pad(0.15));
+
+        setStatus(
+          `${meta.fixed}/${meta.total} fixes · ${meta.veg_frames} frames sampled · ${anomalies.length} anomalies`,
+        );
+      }
+
+      function uploadFile(file) {
+        return new Promise((resolve, reject) => {
+          const xhr = new XMLHttpRequest();
+          const form = new FormData();
+          form.append("file", file);
+          xhr.open("POST", "/upload");
+          xhr.upload.addEventListener("progress", (e) => {
+            if (e.lengthComputable) {
+              const pct = (e.loaded / e.total) * 100;
+              progressBar.style.width = pct.toFixed(1) + "%";
+              if (pct < 100)
+                setStatus(`Uploading… ${pct.toFixed(0)}%`);
+              else setStatus("Analyzing on server…");
+            }
+          });
+          xhr.addEventListener("load", () => {
+            try {
+              const body = JSON.parse(xhr.responseText);
+              if (xhr.status >= 200 && xhr.status < 300) resolve(body);
+              else reject(new Error(body.error || `HTTP ${xhr.status}`));
+            } catch {
+              reject(new Error(`HTTP ${xhr.status}`));
+            }
+          });
+          xhr.addEventListener("error", () => reject(new Error("Network error")));
+          xhr.send(form);
+        });
+      }
+
+      uploadBtn.addEventListener("click", async () => {
+        const file = fileInput.files[0];
+        if (!file) {
+          setStatus("Pick an MP4 first.", true);
+          return;
+        }
+        uploadBtn.disabled = true;
+        progressWrap.style.display = "block";
+        progressBar.style.width = "0%";
+        setStatus("Uploading…");
+        try {
+          const result = await uploadFile(file);
+          render(result);
+        } catch (err) {
+          setStatus(err.message || "Upload failed", true);
+        } finally {
+          uploadBtn.disabled = false;
+          setTimeout(() => {
+            progressWrap.style.display = "none";
+          }, 400);
+        }
+      });
+    </script>
+  </body>
+</html>
